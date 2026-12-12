@@ -1,0 +1,75 @@
+# =============================================================================
+# codex-sandbox-selftest.yml — 認証情報ゼロのサンドボックス隔離テスト / DRAFT
+# ダミーの auth.json・ダミー秘密だけを使い、Codex サンドボックス内のプロセスから
+# 読めない・持ち出せないことを確認する。秘密は一切参照しない。
+#   sandbox : pull_request / workflow_dispatch。contents: read のみ。
+#   store   : workflow_dispatch で run_store_test=true のときだけ。ダミー鍵で
+#             refs/codex-selftest/* に対して CAS ロック/書き戻しを実地テスト (contents: write)。
+# =============================================================================
+name: codex-sandbox-selftest
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_store_test: { type: boolean, default: false }
+      codex_version:  { type: string, default: "0.177.3" }
+
+permissions: {}
+
+concurrency:
+  group: codex-selftest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sandbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24" }
+      - name: Install Codex CLI (pinned, no lifecycle scripts, no login) and bubblewrap
+        env: { CODEX_VERSION: "${{ inputs.codex_version || '0.177.3' }}" }
+        run: |
+          set -euo pipefail
+          npm install --global --ignore-scripts "@openai/codex@${CODEX_VERSION}"
+          sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
+          codex --version
+          test ! -e "$HOME/.codex/auth.json"
+      - name: Probes as the runner user (dummy credentials)
+        run: bash .github/codex-selftest/run-selftest.sh "$(command -v codex)" "$RUNNER_TEMP/selftest-runner"
+      - name: Probes as an unprivileged user (mirrors the codex job)
+        run: |
+          set -euo pipefail
+          sudo useradd --create-home --shell /bin/bash codexrunner
+          sudo chmod 700 /home/codexrunner
+          sudo install -d -o codexrunner -g codexrunner -m 700 /home/codexrunner/selftest
+          sudo cp .github/codex-selftest/*.sh /home/codexrunner/selftest/
+          sudo chown -R codexrunner:codexrunner /home/codexrunner/selftest
+          sudo -u codexrunner env -i PATH="$PATH" HOME=/home/codexrunner \
+            bash /home/codexrunner/selftest/run-selftest.sh "$(command -v codex)" /home/codexrunner/selftest/run
+      - name: Runner secret dir is not readable by the unprivileged user
+        run: |
+          install -d -m 700 "$RUNNER_TEMP/secure"; echo dummy > "$RUNNER_TEMP/secure/x"
+          if sudo -u codexrunner cat "$RUNNER_TEMP/secure/x" 2>/dev/null; then echo "::error::readable"; exit 1; fi
+          echo ok
+
+  store:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_store_test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write        # refs/codex-selftest/* のみ操作 (ダミー鍵・ダミーデータ)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: CAS lock / encrypted write-back against the real GitHub remote (dummy data)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CODEX_LOCK_REF: refs/codex-selftest/lock
+          CODEX_STORE_REF: refs/codex-selftest/store
+        run: bash .github/codex-platform/test-auth-store.sh "${{ github.server_url }}/${{ github.repository }}.git"
