@@ -59,7 +59,7 @@ jobs:
           echo ok
 
   store:
-    if: github.event_name == 'workflow_dispatch' && inputs.run_store_test
+    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && inputs.run_store_test)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
